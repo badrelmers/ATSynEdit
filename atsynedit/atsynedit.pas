@@ -843,6 +843,9 @@ type
     FWrapMode: TATEditorWrapMode;
     FWrapModeOnForMargin: boolean; //on toggling off->on - activate "by window or margin" mode
     FWrapUpdateNeeded: boolean;
+    //2026.12 (CudaText #6740): one-shot: the line-permuting command already
+    //moved the fold ranges, the next DeletedAll must not clear them
+    FFoldRangesConsistent: boolean;
     FWrapIndented: boolean;
     FWrapAddSpace: integer;
     FWrapEnabledForMaxLines: integer;
@@ -1191,6 +1194,9 @@ type
     procedure DoChangeBookmarks;
     procedure DoHandleWheelRecord(const ARec: TATEditorWheelRecord);
     procedure DoStringsOnUnfoldLine(Sender: TObject; ALine: SizeInt);
+    //2026.12 (CudaText #6740): folds follow line permutations (sort/reverse/
+    //shuffle), and are not cleared by the following DeletedAll event
+    procedure DoStringsOnLineItemsPermute(Sender: TObject; const AMap: TATIntArray);
     function FindLineNextNonspaceBegin(const ALine: UnicodeString; AFromOffset: integer): integer;
     function FindLineNextNonspaceEnd(const ALine: UnicodeString; AFromOffset: integer): integer;
     function FindUnpairedBracketBackward(const ALine: UnicodeString;
@@ -5736,6 +5742,7 @@ begin
   //FStringsInt.OnUndoAfter:= @DoStringsOnUndoAfter;
   FStringsInt.OnUndoTooLongLine:= @DoStringsOnUndoTooLongLine;
   FStringsInt.OnUnfoldLine:= @DoStringsOnUnfoldLine;
+  FStringsInt.OnLineItemsPermute:= @DoStringsOnLineItemsPermute;
 
   FFold:= TATFoldRanges.Create;
   FFoldStyle:= cInitFoldStyle;
@@ -11228,15 +11235,36 @@ var
 begin
   St:= Strings;
 
+  if (AChange=TATLineChangeKind.DeletedAll) and FFoldRangesConsistent then
+    //2026.12 (CudaText #6740): the command (sort/reverse/shuffle,
+    //delete-blanks/dups) already moved the fold ranges to their new lines;
+    //this DeletedAll is fired only to make lexers reparse, it must not
+    //clear the ranges
+    FFoldRangesConsistent:= false
+  else
   if Fold.Count>0 then
   begin
-    Fold.Update(AChange, ALine, AItemCount);
+    //2026.12 (CudaText #6740): pass St.Count, so Fold.Update can clamp
+    //range ends after deletions reaching the end of document
+    Fold.Update(AChange, ALine, AItemCount, St.Count);
     Fold.ClearLineIndexer(St.Count, true);
     Fold.UpdateLineIndexer;
   end;
 
   if not St.EditingActive then
     FlushEditingChangeEx(AChange, ALine, AItemCount);
+end;
+
+procedure TATSynEdit.DoStringsOnLineItemsPermute(Sender: TObject; const AMap: TATIntArray);
+//see comment in declaration
+begin
+  if Length(AMap)>0 then
+  begin
+    Fold.UpdateLineMap(AMap);
+    Fold.ClearLineIndexer(Strings.Count, true);
+    Fold.UpdateLineIndexer;
+  end;
+  FFoldRangesConsistent:= true; //one-shot: consumed by the next DeletedAll
 end;
 
 procedure TATSynEdit.DoStringsOnChangeLog(Sender: TObject; ALine: SizeInt);

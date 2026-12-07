@@ -266,7 +266,9 @@ begin
   DoCaretsDeleteOnSameLines;
 
   St.BeginUndoGroup;
-  St.EnabledBookmarksUpdate:= false;
+  //2026.12 (CudaText #6740): don't disable bookmarks update anymore:
+  //LineMove now fires the Moved event, and bookmarks must follow the moved
+  //lines (before, the flag was needed for the old LineDelete+LineInsert code)
 
   try
     for iCaret:= Carets.Count-1 downto 0 do
@@ -350,7 +352,6 @@ begin
     end;
   finally
     St.EndUndoGroup;
-    St.EnabledBookmarksUpdate:= true;
   end;
 
   FWrapUpdateNeeded:= true;

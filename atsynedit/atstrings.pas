@@ -192,6 +192,13 @@ type
     function GetItem(AIndex: SizeInt): PATStringItem;
     procedure Deref(Item: Pointer); override; overload;
     procedure SortRange(L, R: SizeInt; Compare: TFPSListCompareFunc);
+    //2026.12 (CudaText #6740): sorts items [L..R] in-place with the same
+    //QuickSort algorithm which TFPSList.QuickSort uses (same pivot choice,
+    //same partition, so the resulting order is identical), and reports the
+    //made permutation: AMap must point to R-L+1 integers initialized to
+    //identity (AMap^[k]=k); after the call AMap^[k] is the original index
+    //(relative to L) of the item which ended at slot L+k
+    procedure SortRangeWithMap(L, R: SizeInt; Compare: TFPSListCompareFunc; AMap: PSizeInt);
   end;
 
 type
@@ -222,6 +229,16 @@ type
   TATStringsUndoBeforeEvent = procedure(Sender: TObject; AX, AY: SizeInt; var ABlockEvent: boolean) of object;
   TATStringsUndoAfterEvent = procedure(Sender: TObject; AX, AY: SizeInt) of object;
   TATStringsUnfoldLineEvent = procedure(Sender: TObject; ALine: SizeInt) of object;
+  //2026.12 (CudaText #6740): fired by UpdateLineItemsAfterPermute() and by
+  //the delete-blanks/dups commands, to notify the editor (which owns the
+  //fold-range list) that line-anchored items are already consistent with
+  //the new line layout:
+  //- AMap non-empty: it is a permutation, AMap[old index]=new index;
+  //  the consumer must permute its items (e.g. fold ranges) accordingly
+  //- AMap empty: no permutation, but the items already followed the line
+  //  events; the consumer must not clear them on the following
+  //  DeletedAll event (which is fired only to make lexers reparse)
+  TATStringsLineMapEvent = procedure(Sender: TObject; const AMap: TATIntArray) of object;
   TATStringsProgressEvent = procedure(Sender: TObject; var ACancel: boolean) of object;
 
 type
@@ -280,6 +297,7 @@ type
     FOnUndoTooLongLine: TATStringsUndoAfterEvent;
     FOnChangeBlock: TATStringsChangeBlockEvent;
     FOnUnfoldLine: TATStringsUnfoldLineEvent;
+    FOnLineItemsPermute: TATStringsLineMapEvent;
     FChangeBlockActive: boolean;
       //to use with OnChangeBlock:
       //indicates that program can ignore separate line changes in OnChange,
@@ -600,7 +618,18 @@ type
     procedure ClearUndo(ALocked: boolean = false);
     procedure ClearLineStatesUpdated;
     procedure DoEventLog(ALine: SizeInt);
-    procedure DoEventChange(AChange: TATLineChangeKind; ALineIndex, AItemCount: SizeInt);
+    //AUpdateLineItems=false: don't call Update() of bookmarks/gaps/gutter-decors,
+    //caller already moved them to new line indexes (e.g. via UpdateLineItemsAfterPermute);
+    //OnChangeEx/OnChangeEx2 events are fired in any case
+    procedure DoEventChange(AChange: TATLineChangeKind; ALineIndex, AItemCount: SizeInt; AUpdateLineItems: boolean = true);
+    //2026.12 (CudaText #6740): move bookmarks/gaps/gutter-decors to new line
+    //indexes given by AMap[old index] (permutation made by sort/reverse/shuffle);
+    //must be called after the physical permutation, before DoEventChange(DeletedAll, -1, 1, false)
+    procedure UpdateLineItemsAfterPermute(const AMap: TATIntArray);
+    //2026.12 (CudaText #6740): for the delete-blanks/dups commands: notify
+    //the editor that line items are already consistent (they followed the
+    //Deleted events), so the final DeletedAll must not clear fold ranges
+    procedure NotifyLineItemsAlreadyMoved;
     //misc
     procedure ActionSaveLastEditionPos(AX: SizeInt=-1; AY: SizeInt=-1);
     procedure ActionGotoLastEditionPos;
@@ -617,6 +646,7 @@ type
     property OnUndoAfter: TATStringsUndoAfterEvent read FOnUndoAfter write FOnUndoAfter;
     property OnUndoTooLongLine: TATStringsUndoAfterEvent read FOnUndoTooLongLine write FOnUndoTooLongLine;
     property OnUnfoldLine: TATStringsUnfoldLineEvent read FOnUnfoldLine write FOnUnfoldLine;
+    property OnLineItemsPermute: TATStringsLineMapEvent read FOnLineItemsPermute write FOnLineItemsPermute;
   end;
 
 type
@@ -632,7 +662,8 @@ uses
   FileUtil,
   LCLVersion,
   Math,
-  ATStringProc_Separator;
+  ATStringProc_Separator,
+  ATSynEdit_fgl_sortbase;
 
 var
   //counter for TATStrings.InstanceId (atomic: instances can be created on background threads)
@@ -1246,6 +1277,71 @@ end;
 procedure TATStringItemList.SortRange(L, R: SizeInt; Compare: TFPSListCompareFunc);
 begin
   QuickSort(L, R, Compare);
+end;
+
+{ helpers for TATStringItemList.SortRangeWithMap (CudaText #6740) }
+type
+  PATSortItemsContext = ^TATSortItemsContext;
+  TATSortItemsContext = record
+    Func: TFPSListCompareFunc; //comparer method of TATStrings
+    Base: PByte; //address of item slot L
+    Idxs: PSizeInt; //parallel array of original indexes
+    Temp: PByte; //temp buffer for item swap
+    ItemSize: SizeInt;
+  end;
+
+function _SortItemsWithContext(Item1, Item2, Context: Pointer): Integer;
+begin
+  Result:= PATSortItemsContext(Context)^.Func(Item1, Item2);
+end;
+
+procedure _SortItemsExchange(Item1, Item2, Context: Pointer);
+//swaps two inline items (like the built-in QuickSort does with its temp
+//buffer) and the matching Idxs[] entries
+var
+  Ctx: PATSortItemsContext;
+  i, j, t: SizeInt;
+begin
+  Ctx:= PATSortItemsContext(Context);
+  i:= (PByte(Item1)-Ctx^.Base) div Ctx^.ItemSize;
+  j:= (PByte(Item2)-Ctx^.Base) div Ctx^.ItemSize;
+  System.Move(PByte(Item1)^, Ctx^.Temp^, Ctx^.ItemSize);
+  System.Move(PByte(Item2)^, PByte(Item1)^, Ctx^.ItemSize);
+  System.Move(Ctx^.Temp^, PByte(Item2)^, Ctx^.ItemSize);
+  t:= Ctx^.Idxs[i];
+  Ctx^.Idxs[i]:= Ctx^.Idxs[j];
+  Ctx^.Idxs[j]:= t;
+end;
+
+procedure TATStringItemList.SortRangeWithMap(L, R: SizeInt; Compare: TFPSListCompareFunc; AMap: PSizeInt);
+var
+  Ctx: TATSortItemsContext;
+begin
+  if R<=L then exit;
+  Ctx.Func:= Compare;
+  Ctx.Base:= InternalGet(L);
+  Ctx.Idxs:= AMap;
+  Ctx.ItemSize:= FItemSize;
+  GetMem(Ctx.Temp, FItemSize);
+  try
+    QuickSort_ItemList_CustomItemExchanger_Context(
+      InternalGet(L), R-L+1, FItemSize,
+      @_SortItemsWithContext, @_SortItemsExchange, @Ctx);
+  finally
+    FreeMem(Ctx.Temp);
+  end;
+end;
+
+procedure InvertLineMap(var AMap: TATIntArray);
+//AMap on input: AMap[new index] = old index
+//AMap on output: AMap[old index] = new index
+var
+  Tmp: TATIntArray;
+  i: SizeInt;
+begin
+  Tmp:= Copy(AMap);
+  for i:= 0 to High(AMap) do
+    AMap[Tmp[i]]:= i;
 end;
 
 { TATStrings }
@@ -2089,6 +2185,10 @@ var
   ItemFrom, ItemTo: PATStringItem;
   NLineMin, NLineMax, i: SizeInt;
 begin
+  if AIndexFrom=AIndexTo then exit;
+  if not IsIndexValid(AIndexFrom) then exit;
+  if not IsIndexValid(AIndexTo) then exit;
+
   UpdateModified;
 
   if AWithUndo then
@@ -2117,7 +2217,11 @@ begin
   for i:= NLineMin to NLineMax do
     FIndexesOfEditedLines.Add(i);
 
+  //2026.12 (CudaText #6740): notify consumers, so bookmarks/gaps/decors/
+  //fold-ranges move with their lines (event is fired after the physical move;
+  //ALineIndex=line index before the move, AItemCount=line index after it)
   DoEventLog(NLineMin);
+  DoEventChange(TATLineChangeKind.Moved, AIndexFrom, AIndexTo);
 end;
 
 function TATStrings.LineSubLen(ALineIndex, APosFrom, ALen: SizeInt): SizeInt;
@@ -4188,18 +4292,30 @@ end;
 
 function TATStrings.ActionDeleteAllBlanks: boolean;
 var
-  i: SizeInt;
+  i, j: SizeInt;
 begin
   Result:= false;
   ClearUndo;
   ClearLineStates(false);
 
-  for i:= Count-1 downto 0 do
+  //2026.12 (CudaText #6740): delete runs of lines with proper Deleted
+  //events (fired before each DeleteRange, like LineBlockDelete does),
+  //so bookmarks/gaps/decors follow their lines instead of being cleared
+  i:= Count-1;
+  while i>=0 do
     if LinesBlank[i] then
     begin
-      FList.Delete(i);
+      j:= i;
+      while (j-1>=0) and LinesBlank[j-1] do
+        Dec(j);
+      DoEventLog(j);
+      DoEventChange(TATLineChangeKind.Deleted, j, i-j+1);
+      FList.DeleteRange(j, i);
       Result:= true;
-    end;
+      i:= j-1;
+    end
+    else
+      Dec(i);
 
   if Result then
   begin
@@ -4208,25 +4324,39 @@ begin
     ClearLineStates(false);
     UpdateModified;
 
-    DoEventChange(TATLineChangeKind.DeletedAll, -1, 1);
+    //folds already followed the per-run Deleted events: don't clear them
+    NotifyLineItemsAlreadyMoved;
+    DoEventChange(TATLineChangeKind.DeletedAll, -1, 1, false);
     DoEventLog(0);
   end;
 end;
 
 function TATStrings.ActionDeleteAdjacentBlanks: boolean;
 var
-  i: SizeInt;
+  i, j: SizeInt;
 begin
   Result:= false;
   ClearUndo;
   ClearLineStates(false);
 
-  for i:= Count-1 downto 1{!} do
+  //2026.12 (CudaText #6740): run-based deletion with proper events,
+  //see ActionDeleteAllBlanks; a run of blanks keeps its 1st line
+  //(test for the 1st blank line of a group is false, so it never enters a run)
+  i:= Count-1;
+  while i>=1{!} do
     if LinesBlank[i] and LinesBlank[i-1] then
     begin
-      FList.Delete(i);
+      j:= i;
+      while (j-1>=1) and LinesBlank[j-1] and LinesBlank[j-2] do
+        Dec(j);
+      DoEventLog(j);
+      DoEventChange(TATLineChangeKind.Deleted, j, i-j+1);
+      FList.DeleteRange(j, i);
       Result:= true;
-    end;
+      i:= j-1;
+    end
+    else
+      Dec(i);
 
   if Result then
   begin
@@ -4234,25 +4364,38 @@ begin
     ClearLineStates(false);
     UpdateModified;
 
-    DoEventChange(TATLineChangeKind.DeletedAll, -1, 1);
+    //folds already followed the per-run Deleted events: don't clear them
+    NotifyLineItemsAlreadyMoved;
+    DoEventChange(TATLineChangeKind.DeletedAll, -1, 1, false);
     DoEventLog(0);
   end;
 end;
 
 function TATStrings.ActionDeleteAdjacentDups: boolean;
 var
-  i: SizeInt;
+  i, j: SizeInt;
 begin
   Result:= false;
   ClearUndo;
   ClearLineStates(false);
 
-  for i:= Count-1 downto 1{!} do
+  //2026.12 (CudaText #6740): run-based deletion with proper events,
+  //see ActionDeleteAllBlanks; each group of equal lines keeps its 1st line
+  i:= Count-1;
+  while i>=1{!} do
     if (LinesLen[i]=LinesLen[i-1]) and (Lines[i]=Lines[i-1]) then
     begin
-      FList.Delete(i);
+      j:= i;
+      while (j-1>=1) and (LinesLen[j-1]=LinesLen[j-2]) and (Lines[j-1]=Lines[j-2]) do
+        Dec(j);
+      DoEventLog(j);
+      DoEventChange(TATLineChangeKind.Deleted, j, i-j+1);
+      FList.DeleteRange(j, i);
       Result:= true;
-    end;
+      i:= j-1;
+    end
+    else
+      Dec(i);
 
   if Result then
   begin
@@ -4260,7 +4403,9 @@ begin
     ClearLineStates(false);
     UpdateModified;
 
-    DoEventChange(TATLineChangeKind.DeletedAll, -1, 1);
+    //folds already followed the per-run Deleted events: don't clear them
+    NotifyLineItemsAlreadyMoved;
+    DoEventChange(TATLineChangeKind.DeletedAll, -1, 1, false);
     DoEventLog(0);
   end;
 end;
@@ -4269,25 +4414,44 @@ function TATStrings.ActionDeleteAllDups(AKeepBlanks: boolean): boolean;
 var
   i, j, NLen: SizeInt;
   S: UnicodeString;
+
+  function IsDup(ALine: SizeInt): boolean;
+  var
+    k: SizeInt;
+  begin
+    if AKeepBlanks then
+      if LinesBlank[ALine] then
+        exit(false);
+    S:= Lines[ALine];
+    NLen:= Length(S);
+    for k:= 0 to ALine-1 do
+      if (NLen=LinesLen[k]) and (S=Lines[k]) then
+        exit(true);
+    Result:= false;
+  end;
+
 begin
   Result:= false;
   ClearUndo;
   ClearLineStates(false);
 
-  for i:= Count-1 downto 1{!} do
-  begin
-    if AKeepBlanks then
-      if LinesBlank[i] then Continue;
-    S:= Lines[i];
-    NLen:= Length(S);
-    for j:= 0 to i-1 do
-      if (NLen=LinesLen[j]) and (S=Lines[j]) then
-      begin
-        FList.Delete(i);
-        Result:= true;
-        Break
-      end;
-  end;
+  //2026.12 (CudaText #6740): run-based deletion with proper events,
+  //see ActionDeleteAllBlanks; each group of equal lines keeps its 1st line
+  i:= Count-1;
+  while i>=1{!} do
+    if IsDup(i) then
+    begin
+      j:= i;
+      while (j-1>=1) and IsDup(j-1) do
+        Dec(j);
+      DoEventLog(j);
+      DoEventChange(TATLineChangeKind.Deleted, j, i-j+1);
+      FList.DeleteRange(j, i);
+      Result:= true;
+      i:= j-1;
+    end
+    else
+      Dec(i);
 
   if Result then
   begin
@@ -4295,7 +4459,9 @@ begin
     ClearLineStates(false);
     UpdateModified;
 
-    DoEventChange(TATLineChangeKind.DeletedAll, -1, 1);
+    //folds already followed the per-run Deleted events: don't clear them
+    NotifyLineItemsAlreadyMoved;
+    DoEventChange(TATLineChangeKind.DeletedAll, -1, 1, false);
     DoEventLog(0);
   end;
 end;
@@ -4303,6 +4469,7 @@ end;
 
 procedure TATStrings.ActionReverseLines;
 var
+  Map: TATIntArray;
   NCount, NMiddle, i: SizeInt;
 begin
   ActionEnsureFinalEol;
@@ -4329,13 +4496,25 @@ begin
   ClearLineStates(false);
   UpdateModified;
 
-  DoEventChange(TATLineChangeKind.DeletedAll, -1, 1);
+  //2026.12 (CudaText #6740): bookmarks/gaps/decors follow their lines;
+  //the re-added fake line (index NCount) keeps its index
+  SetLength(Map, Count);
+  for i:= 0 to NCount-1 do
+    Map[i]:= NCount-1-i;
+  if Count>NCount then
+    Map[NCount]:= NCount;
+  UpdateLineItemsAfterPermute(Map);
+
+  //DeletedAll is needed for lexers (full reparse); line items are not
+  //cleared: they were already moved to the new line indexes above
+  DoEventChange(TATLineChangeKind.DeletedAll, -1, 1, false);
   DoEventLog(0);
 end;
 
 procedure TATStrings.ActionShuffleLines;
 var
-  Cnt, i: SizeInt;
+  Map: TATIntArray;
+  Cnt, i, j, t: SizeInt;
 begin
   UpdateModified;
   ActionEnsureFinalEol;
@@ -4351,15 +4530,38 @@ begin
   ClearUndo;
   ClearLineStates(false);
 
+  //2026.12 (CudaText #6740): track the permutation, to move line items;
+  //Map[k] is the original index of the item which is now at slot k
+  SetLength(Map, Cnt);
+  for i:= 0 to Cnt-1 do
+    Map[i]:= i;
+
   // https://stackoverflow.com/a/14006825/6792690
   for i:= Cnt-1 downto 1 do
-    FList.Exchange(i, Random(i+1));
+  begin
+    j:= Random(i+1);
+    FList.Exchange(i, j);
+    t:= Map[i];
+    Map[i]:= Map[j];
+    Map[j]:= t;
+  end;
+
+  //Map[old index] must give the NEW index: invert the permutation
+  InvertLineMap(Map);
 
   ActionAddFakeLineIfNeeded;
   ClearLineStates(false);
   UpdateModified;
 
-  DoEventChange(TATLineChangeKind.DeletedAll, -1, 1);
+  //2026.12 (CudaText #6740): bookmarks/gaps/decors follow their lines;
+  //the re-added fake line (index Cnt) keeps its index
+  //(Map is already inverted to Map[old index]=new index by InvertLineMap)
+  SetLength(Map, Count);
+  if Count>Cnt then
+    Map[Cnt]:= Cnt;
+  UpdateLineItemsAfterPermute(Map);
+
+  DoEventChange(TATLineChangeKind.DeletedAll, -1, 1, false);
   DoEventLog(0);
 end;
 
@@ -4773,7 +4975,8 @@ begin
     FOnChangeLog(Self, ALine);
 end;
 
-procedure TATStrings.DoEventChange(AChange: TATLineChangeKind; ALineIndex, AItemCount: SizeInt);
+procedure TATStrings.DoEventChange(AChange: TATLineChangeKind; ALineIndex, AItemCount: SizeInt;
+  AUpdateLineItems: boolean = true);
 begin
   if not FEnabledChangeEvents then exit;
 
@@ -4783,6 +4986,8 @@ begin
   //Edited lines are also indexed here: AddUpdatesAction() indexes them only
   //when undo items are made (AddUndoItem exits when UndoLimit=0), while the
   //incremental WrapInfo update needs edited-line indexes in any case.
+  //Kind=Moved is not recorded: LineMove() callers mark the moved line-range
+  //as edited lines themselves, which gives the full wrap recalc for it.
   case AChange of
     TATLineChangeKind.Added:
       WrapStructRecord(TATWrapStructOpKind.Inserted, ALineIndex, AItemCount);
@@ -4799,23 +5004,59 @@ begin
         end;
   end;
 
-  FGaps.Update(AChange, ALineIndex, AItemCount);
-
-  if FEnabledBookmarksUpdate then
+  if AUpdateLineItems then
   begin
-    FBookmarks.Update(AChange, ALineIndex, AItemCount, Count);
-    FBookmarks2.Update(AChange, ALineIndex, AItemCount, Count);
-  end;
+    FGaps.Update(AChange, ALineIndex, AItemCount, Count);
 
-  if Assigned(FGutterDecor1) then
-    FGutterDecor1.Update(AChange, ALineIndex, AItemCount, Count);
-  if Assigned(FGutterDecor2) then
-    FGutterDecor2.Update(AChange, ALineIndex, AItemCount, Count);
+    if FEnabledBookmarksUpdate then
+    begin
+      FBookmarks.Update(AChange, ALineIndex, AItemCount, Count);
+      FBookmarks2.Update(AChange, ALineIndex, AItemCount, Count);
+    end;
+
+    if Assigned(FGutterDecor1) then
+      FGutterDecor1.Update(AChange, ALineIndex, AItemCount, Count);
+    if Assigned(FGutterDecor2) then
+      FGutterDecor2.Update(AChange, ALineIndex, AItemCount, Count);
+  end;
 
   if Assigned(FOnChangeEx) then
     FOnChangeEx(Self, AChange, ALineIndex, AItemCount);
   if Assigned(FOnChangeEx2) then
     FOnChangeEx2(Self, AChange, ALineIndex, AItemCount);
+end;
+
+procedure TATStrings.UpdateLineItemsAfterPermute(const AMap: TATIntArray);
+//see comment in declaration
+begin
+  FGaps.UpdateLineMap(AMap);
+  FBookmarks.UpdateLineMap(AMap);
+  FBookmarks2.UpdateLineMap(AMap);
+  if Assigned(FGutterDecor1) then
+    FGutterDecor1.UpdateLineMap(AMap);
+  if Assigned(FGutterDecor2) then
+    FGutterDecor2.UpdateLineMap(AMap);
+
+  //the fold-range list is owned by the editor, not by TATStrings:
+  //notify it, so fold ranges follow the permutation too (and are not
+  //cleared by the following DeletedAll event)
+  if Assigned(FOnLineItemsPermute) then
+    FOnLineItemsPermute(Self, AMap);
+end;
+
+procedure TATStrings.NotifyLineItemsAlreadyMoved;
+//2026.12 (CudaText #6740): for the delete-blanks/dups commands: line items
+//(incl. fold ranges) already followed the per-run Deleted events; fire the
+//permute notification with an empty map, so the editor does not clear its
+//fold ranges on the final DeletedAll event (which is fired for lexers only)
+var
+  Map: TATIntArray;
+begin
+  if Assigned(FOnLineItemsPermute) then
+  begin
+    Map:= nil;
+    FOnLineItemsPermute(Self, Map);
+  end;
 end;
 
 procedure TATStrings.ClearSeparators;
@@ -4934,7 +5175,10 @@ procedure TATStrings.ActionSort(AAction: TATStringsSortAction; AFrom, ATo: SizeI
   end;
   //
 var
+  Map: TATIntArray;
+  Idxs: array of SizeInt;
   Func: TFPSListCompareFunc;
+  NFrom, NTo, NCount, NMapCount, i: SizeInt;
   bAllText, bWasFakeLine: boolean;
 begin
   bWasFakeLine:= IsLastLineFake;
@@ -4964,22 +5208,53 @@ begin
 
   ClearUndo;
 
+  //2026.12 (CudaText #6740): sort with permutation tracking, so bookmarks/
+  //gaps/decors can follow their lines; SortRangeWithMap makes exactly the
+  //same sorting which FList.Sort/SortRange did before
+  if bAllText then
+  begin
+    NFrom:= 0;
+    NTo:= Count-1;
+  end
+  else
+  begin
+    NFrom:= Max(0, AFrom);
+    NTo:= Min(Count-1, ATo);
+  end;
+  NCount:= NTo-NFrom+1;
+
+  SetLength(Idxs, NCount);
+  for i:= 0 to NCount-1 do
+    Idxs[i]:= i;
+
+  if NCount>0 then
+    FList.SortRangeWithMap(NFrom, NTo, Func, @Idxs[0]);
+
   if bAllText then
   begin
     //RemoveEmptyLines; //GitHub user asked to not remove empty lines, issue #6094
-    FList.Sort(Func);
     if bWasFakeLine then
       ActionAddFakeLineIfNeeded;
-  end
-  else
-    FList.SortRange(AFrom, ATo, Func);
+  end;
 
   EnableCachedWrapinfoUpdate:= false;
   ChangeLineStates(AFrom, ATo);
   UpdateModified;
 
-  //this clears all bookmarks, ranges, decors - it's ok
-  DoEventChange(TATLineChangeKind.DeletedAll, -1, 1);
+  //2026.12 (CudaText #6740): map[old line index] = new line index;
+  //identity outside of the sorted range
+  NMapCount:= Count;
+  SetLength(Map, NMapCount);
+  for i:= 0 to NMapCount-1 do
+    Map[i]:= i;
+  for i:= 0 to NCount-1 do
+    Map[NFrom+Idxs[i]]:= NFrom+i;
+  UpdateLineItemsAfterPermute(Map);
+
+  //DeletedAll is needed for lexers (full reparse); line items are not
+  //cleared: they were already moved to the new line indexes above
+  //(this fixes the old behavior of losing all bookmarks, CudaText #6740)
+  DoEventChange(TATLineChangeKind.DeletedAll, -1, 1, false);
   DoEventLog(0);
 end;
 

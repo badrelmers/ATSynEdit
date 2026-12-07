@@ -459,7 +459,13 @@ begin
     //and check how 4 carets were shifted down.
 
     DoEventLog(AY);
-    DoEventChange(TATLineChangeKind.Added, AY, AShift.Y);
+    //2026.12 (CudaText #6740): the added lines begin below line AY, so the
+    //'Added' event must use AY+1: line-anchored items (bookmarks, folds,
+    //gutter decors, gaps) on line AY must stay on the 1st part of the split
+    //line, like it works on pressing Enter (TextInsertEol fires Added for
+    //line AY+1). Line AY itself is reported separately by the Edited event,
+    //which SetLine() fires for it
+    DoEventChange(TATLineChangeKind.Added, AY+1, AShift.Y);
     //to check DoEventChange params are ok:
     //paste eg 3-lines block, when a bookmark exists below,
     //and check how bookmark was shifted down.

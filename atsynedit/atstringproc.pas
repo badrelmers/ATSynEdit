@@ -54,7 +54,18 @@ type
     Edited,
     Added,
     Deleted,
-    DeletedAll
+    DeletedAll,
+    //2026.12 (CudaText #6740): event for TATStrings.LineMove():
+    //ALineIndex is the line's index before the move, AItemCount is the
+    //line's index after the move; event is fired after the physical move.
+    //Unknown kinds must be ignored by event handlers.
+    Moved,
+    //2026.12 (CudaText #6740): event fired by TATStrings after a file/stream
+    //load replaced the document (DoFinalizeLoading): ALineCount is the new
+    //line count; consumers must clamp (not clear) their line-anchored items
+    //into the new document. Fired only when loading replaced a non-empty
+    //document, i.e. items may exist with old line indexes.
+    Loaded
     );
 
 type
@@ -62,6 +73,11 @@ type
   TATInt64Array = array of Int64;
   TATPointPair = packed record X, Y, X2, Y2: integer; end;
   TATPointPairArray = array of TATPointPair;
+
+//2026.12 (CudaText #6740): maps a line index over a completed single-line
+//move "line AFrom moved to ATo" (TATStrings.LineMove semantics): the moved
+//line takes index ATo, lines between AFrom and ATo shift by 1 towards it
+function MapLineIndexOnMove(ALine, AFrom, ATo: integer): integer; inline;
 
 type
   TATMarkerMarkerRecord = record
@@ -311,6 +327,27 @@ implementation
 uses
   Dialogs, Math,
   ATSynEdit_CharSizeArray;
+
+function MapLineIndexOnMove(ALine, AFrom, ATo: integer): integer; inline;
+begin
+  if AFrom=ATo then
+    exit(ALine);
+  if ALine=AFrom then
+    exit(ATo);
+  if AFrom<ATo then
+  begin
+    //moved down: lines AFrom+1..ATo shift up
+    if (ALine>AFrom) and (ALine<=ATo) then
+      exit(ALine-1);
+  end
+  else
+  begin
+    //moved up: lines ATo..AFrom-1 shift down
+    if (ALine>=ATo) and (ALine<AFrom) then
+      exit(ALine+1);
+  end;
+  Result:= ALine;
+end;
 
 function ATPoint(const X, Y: Int64): TATPoint;
 begin

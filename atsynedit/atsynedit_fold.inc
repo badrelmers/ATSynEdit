@@ -85,16 +85,11 @@ var
   Line1, Line2: integer;
   iLine, i, j: integer;
 begin
-  Strs:= Strings;
   RngOuter:= Fold.ItemPtr(ARangeIndex);
-
-  if not Strs.IsIndexValid(RngOuter^.Y) then exit;
-  if not Strs.IsIndexValid(RngOuter^.Y2) then
-    RngOuter^.Y2:= Strs.Count-1;
-
   RngOuter^.Folded:= false;
   FWrapUpdateNeeded:= true;
   //2026.09: hidden-lines map is changed: WrapInfo must be fully recalculated
+  Strs:= Strings;
   Strs.WrapStructInvalidate;
   RangeIndexes:= FFold.FindRanges(ARangeIndex, true{OnlyFolded}, true{TopLevel});
 
@@ -126,7 +121,6 @@ begin
   for i:= 0 to High(RangeIndexes) do
   begin
     Rng:= Fold.ItemPtr(RangeIndexes[i]);
-    if not Strs.IsIndexValid(Rng^.Y) then Break;
     Strs.LinesHidden[Rng^.Y, FEditorIndex]:= false;
   end;
 end;
@@ -138,11 +132,6 @@ var
 begin
   St:= Strings;
   Range:= Fold.ItemPtr(ARangeIndex);
-
-  if not St.IsIndexValid(Range^.Y) then exit;
-  if not St.IsIndexValid(Range^.Y2) then
-    Range^.Y2:= St.Count-1;
-
   Range^.Folded:= true;
   FWrapUpdateNeeded:= true;
   St.WrapStructInvalidate; //2026.09: hidden-lines map is changed: WrapInfo must be fully recalculated
@@ -195,10 +184,7 @@ var
 begin
   St:= Strings;
   for i:= ALineFrom to ALineTo do
-  begin
-    if not St.IsIndexValid(i) then Break;
     St.LinesHidden[i, FEditorIndex]:= true;
-  end;
 end;
 
 procedure TATSynEdit.DoUnfoldLine(ALine: integer);

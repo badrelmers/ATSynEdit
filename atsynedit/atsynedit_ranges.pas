@@ -127,7 +127,15 @@ type
     function MessageText(AMaxCount: integer): string;
     function MessageLineIndexer(AMaxCount: integer): string;
     procedure UpdateLineIndexer;
-    procedure Update(AChange: TATLineChangeKind; ALineIndex, AItemCount: integer);
+    //ALineCount: line count at the moment of the event (events for Deleted
+    //are fired before the physical deletion, so it is the OLD count).
+    //Default 0 = unknown: no clamping to the new count is done.
+    procedure Update(AChange: TATLineChangeKind; ALineIndex, AItemCount: integer; ALineCount: integer = 0);
+    //2026.12 (CudaText #6740): move ranges to new line indexes given by
+    //AMap[old index] (permutation made by sort/reverse/shuffle commands);
+    //a range is deleted when its lines are no longer one contiguous block
+    //with the header line first
+    procedure UpdateLineMap(const AMap: TATIntArray);
     property HasTagPersist: boolean read FHasTagPersist;
     property HasStaples: boolean read FHasStaples;
     procedure BackupPersistentRanges;
@@ -899,39 +907,52 @@ begin
   end;
 end;
 
-procedure TATFoldRanges.Update(AChange: TATLineChangeKind; ALineIndex, AItemCount: integer);
+procedure TATFoldRanges.Update(AChange: TATLineChangeKind; ALineIndex, AItemCount: integer; ALineCount: integer = 0);
 var
   Rng: PATFoldRange;
-  i: integer;
+  N, i: integer;
 begin
   case AChange of
     TATLineChangeKind.Deleted:
       for i:= FList.Count-1 downto 0 do
-        begin
-          Rng:= FList.ItemPtr(i);
+      begin
+        Rng:= FList.ItemPtr(i);
 
-          if Rng^.Y>=ALineIndex+AItemCount then
+        if Rng^.Y>=ALineIndex+AItemCount then
+        begin
+          Rng^.Y-= AItemCount;
+          Rng^.Y2-= AItemCount;
+        end
+        else
+        if Rng^.Y>=ALineIndex then
+        begin
+          if Rng^.Y2<=ALineIndex+AItemCount then
+            FList.Delete(i)
+          else
           begin
-            Rng^.Y-= AItemCount;
+            Rng^.Y:= Max(Rng^.Y-AItemCount, ALineIndex);
             Rng^.Y2-= AItemCount;
-          end
-          else
-          if Rng^.Y>=ALineIndex then
-          begin
-            if Rng^.Y2<=ALineIndex+AItemCount then
-              FList.Delete(i)
-            else
-            begin
-              Rng^.Y:= Max(Rng^.Y-AItemCount, ALineIndex);
-              Rng^.Y2-= AItemCount;
-            end;
-          end
-          else
-          if Rng^.Y2>=ALineIndex then
-          begin
-            Rng^.Y2:= ALineIndex;
           end;
+        end
+        else
+        if Rng^.Y2>=ALineIndex+AItemCount then
+        begin
+          //range starts above the deleted block and ends below it:
+          //shift the ending line up, like the lines below the block
+          Rng^.Y2-= AItemCount;
+        end
+        else
+        if Rng^.Y2>=ALineIndex then
+        begin
+          //range starts above the deleted block and ends inside it:
+          //the range keeps only those of its lines which still exist
+          //(CudaText #6740): shrink the end to the last line above the
+          //deleted block (this also fixes the out-of-bounds fold ranges
+          //which the old code made, when the deletion reached the end
+          //of document)
+          Rng^.Y2:= Max(ALineIndex-1, Rng^.Y);
         end;
+      end;
 
     TATLineChangeKind.Added:
       for i:= FList.Count-1 downto 0 do
@@ -950,8 +971,75 @@ begin
           end;
         end;
 
+    TATLineChangeKind.Moved:
+      begin
+        //line moved from ALineIndex to AItemCount (CudaText #6740):
+        //shift range edges like line-anchored items
+        if ALineIndex<>AItemCount then
+          for i:= 0 to FList.Count-1 do
+          begin
+            Rng:= FList.ItemPtr(i);
+            Rng^.Y:= MapLineIndexOnMove(Rng^.Y, ALineIndex, AItemCount);
+            Rng^.Y2:= MapLineIndexOnMove(Rng^.Y2, ALineIndex, AItemCount);
+            if Rng^.Y2<Rng^.Y then
+            begin
+              N:= Rng^.Y;
+              Rng^.Y:= Rng^.Y2;
+              Rng^.Y2:= N;
+            end;
+          end;
+      end;
+
     TATLineChangeKind.DeletedAll:
       Clear;
+
+    TATLineChangeKind.Loaded:
+      begin
+        //2026.12 (CudaText #6740): loading replaced the document:
+        //drop the ranges which start past the new end, clamp the ending
+        //line of the rest (the range keeps its surviving lines)
+        if ALineCount>0 then
+          for i:= FList.Count-1 downto 0 do
+          begin
+            Rng:= FList.ItemPtr(i);
+            if Rng^.Y>=ALineCount then
+              FList.Delete(i)
+            else
+            if Rng^.Y2>=ALineCount then
+              Rng^.Y2:= ALineCount-1;
+          end;
+      end;
+  end;
+end;
+
+procedure TATFoldRanges.UpdateLineMap(const AMap: TATIntArray);
+//see comment in declaration
+var
+  Rng: PATFoldRange;
+  i, NY, NY2: integer;
+begin
+  if Length(AMap)=0 then exit;
+
+  for i:= FList.Count-1 downto 0 do
+  begin
+    Rng:= FList.ItemPtr(i);
+    NY:= Rng^.Y;
+    NY2:= Rng^.Y2;
+    if (NY>=0) and (NY<Length(AMap)) then
+      NY:= AMap[NY];
+    if (NY2>=0) and (NY2<Length(AMap)) then
+      NY2:= AMap[NY2];
+    //the range survives only if its lines are still one contiguous block
+    //with the header line first: AMap is a permutation (distinct values),
+    //so an equal span means the mapped indexes are consecutive; a smaller
+    //(or negative) span means the lines got scattered (or reversed)
+    if (NY2-NY)<>(Rng^.Y2-Rng^.Y) then
+      FList.Delete(i)
+    else
+    begin
+      Rng^.Y:= NY;
+      Rng^.Y2:= NY2;
+    end;
   end;
 end;
 

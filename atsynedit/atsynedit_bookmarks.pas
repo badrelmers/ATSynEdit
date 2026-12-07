@@ -77,6 +77,13 @@ type
     function FindNearest(ALineNum: integer; out AExactMatch: boolean): integer;
     function FindHintForLine(ALineNum: integer): string;
     procedure DeleteDups;
+    //2026.12 (CudaText #6740): sort the list by LineNum (needed after
+    //UpdateLineMap/Moved, which can break the sorted order)
+    procedure SortByLineNum;
+    //2026.12 (CudaText #6740): move items to new line indexes given by
+    //AMap[old index] (permutation made by sort/reverse/shuffle commands);
+ //items on lines not covered by the map are clamped into the map's range
+    procedure UpdateLineMap(const AMap: TATIntArray);
     procedure Update(AChange: TATLineChangeKind; ALine, AItemCount, ALineCount: integer);
     property Modified: boolean read FModified write FModified;
   end;
@@ -267,6 +274,41 @@ begin
   end;
 end;
 
+function _CompareBookmarkItems(const Item1, Item2: TATBookmarkItem): integer;
+begin
+  Result:= Item1.Data.LineNum-Item2.Data.LineNum;
+end;
+
+procedure TATBookmarks.SortByLineNum;
+begin
+  if Count>1 then
+    FList.Sort(@_CompareBookmarkItems);
+end;
+
+procedure TATBookmarks.UpdateLineMap(const AMap: TATIntArray);
+//see comment in declaration
+var
+  Item: PATBookmarkItem;
+  i, N: integer;
+begin
+  if Length(AMap)=0 then exit;
+  for i:= 0 to Count-1 do
+  begin
+    Item:= FList.ItemPtr(i);
+    N:= Item^.Data.LineNum;
+    if (N>=0) and (N<Length(AMap)) then
+      N:= AMap[N]
+    else
+    if N>High(AMap) then
+      N:= High(AMap)
+    else
+      N:= 0;
+    Item^.Data.LineNum:= N;
+  end;
+  SortByLineNum;
+  FModified:= true;
+end;
+
 function TATBookmarks.Find(ALineNum: integer): integer;
 var
   a, b, m, dif: integer;
@@ -339,7 +381,7 @@ procedure TATBookmarks.Update(AChange: TATLineChangeKind;
   ALine, AItemCount, ALineCount: integer);
 var
   Item: PATBookmarkItem;
-  NIndexPlaced, NewLine, i: integer;
+  NNewCount, NewLine, i: integer;
   fAutoDel: TATBookmarkAutoDelete;
 begin
   case AChange of
@@ -369,32 +411,88 @@ begin
         end;
       end;
 
+    TATLineChangeKind.Loaded:
+      begin
+        //2026.12 (CudaText #6740): loading replaced the document:
+        //clamp the bookmarks into it (old line indexes may point past
+        //the new end), then drop duplicates on one line
+        if ALineCount>0 then
+        begin
+          for i:= 0 to Count-1 do
+          begin
+            Item:= FList.ItemPtr(i);
+            if Item^.Data.LineNum>=ALineCount then
+            begin
+              Item^.Data.LineNum:= ALineCount-1;
+              FModified:= true;
+            end;
+          end;
+          DeleteDups;
+        end;
+      end;
+
+    TATLineChangeKind.Moved:
+      begin
+        //line moved from ALine to AItemCount (CudaText #6740):
+        //bookmark follows its line, like other line-anchored items
+        if ALine<>AItemCount then
+        begin
+          for i:= 0 to Count-1 do
+          begin
+            Item:= FList.ItemPtr(i);
+            Item^.Data.LineNum:= MapLineIndexOnMove(Item^.Data.LineNum, ALine, AItemCount);
+          end;
+          SortByLineNum;
+          FModified:= true;
+        end;
+      end;
+
     TATLineChangeKind.Deleted:
       begin
         for i:= 0 to AItemCount-1 do
         begin
-          NIndexPlaced:= Find(ALine+i);
+          NewLine:= Find(ALine+i);
 
-          if (NIndexPlaced>=0) then
+          if (NewLine>=0) then
           begin
-            fAutoDel:= FList.ItemPtr(NIndexPlaced)^.Data.AutoDelete;
+            fAutoDel:= FList.ItemPtr(NewLine)^.Data.AutoDelete;
             if (fAutoDel=TATBookmarkAutoDelete.Delete) or ((fAutoDel=TATBookmarkAutoDelete.ByOption) and ATEditorOptions.BookmarksAutoDelete) then
             begin
-              Delete(NIndexPlaced);
+              Delete(NewLine);
               FModified:= true;
-              NIndexPlaced:= -1;
+              NewLine:= -1;
             end;
           end;
         end;
+
+        //line count after the deletion; ALineCount is the old count, because
+        //Deleted events are fired before the physical deletion (CudaText #6740)
+        NNewCount:= ALineCount-AItemCount;
 
         for i:= Count-1 downto 0 do
         begin
           Item:= FList.ItemPtr(i);
 
-          //spec case for bookmark on last line, keep it if deleting last line
-          if (Item^.Data.LineNum>ALine) or (Item^.Data.LineNum=ALineCount-1) then
+          if Item^.Data.LineNum>=ALine then
           begin
+            //2026.12 (CudaText #6740): all bookmarks at/after the deleted
+            //block are moved up; result is clamped to the new last line,
+            //this fixes out-of-bounds bookmarks when the deletion reaches
+            //the end of document (the old "keep it on the last line" special
+            //case is covered by the LineNum>=ALine condition too).
+            //When the deletion removes the entire document, the bookmark's
+            //line is gone: remove the bookmark (a fake line will be re-added
+            //by the caller, the bookmark must not jump onto it)
+            if NNewCount<=0 then
+            begin
+              Delete(i);
+              Continue;
+            end;
             NewLine:= Max(Item^.Data.LineNum-AItemCount, ALine);
+            if NewLine>=NNewCount then
+              NewLine:= NNewCount-1;
+            if NewLine<0 then
+              NewLine:= 0;
             Item^.Data.LineNum:= NewLine;
             FModified:= true;
           end;

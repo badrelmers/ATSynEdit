@@ -1251,7 +1251,10 @@ const
     'cLineChangeEdited',
     'cLineChangeAdded',
     'cLineChangeDeleted',
-    'cLineChangeDeletedAll'
+    'cLineChangeDeletedAll',
+    //2026.12 (CudaText #6740): new kinds, see TATLineChangeKind
+    'cLineChangeMoved',
+    'cLineChangeLoaded'
     );
 begin
   exit;////

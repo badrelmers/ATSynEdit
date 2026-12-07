@@ -10,7 +10,7 @@ unit ATSynEdit_Gutter_Decor;
 interface
 
 uses
-  Classes, SysUtils, Graphics,
+  Classes, SysUtils, Math, Graphics,
   ATStringProc,
   ATSynEdit_FGL;
 
@@ -81,6 +81,13 @@ type
     function Find(ALineNum: integer; AInsertionIndex: boolean=false): integer;
     function FindHintForLine(ALineNum: integer): string;
     procedure DeleteDups;
+    //2026.12 (CudaText #6740): sort the list by LineNum (needed after
+    //UpdateLineMap/Moved, which can break the sorted order)
+    procedure SortByLineNum;
+    //2026.12 (CudaText #6740): move items to new line indexes given by
+    //AMap[old index] (permutation made by sort/reverse/shuffle commands);
+    //items on lines not covered by the map are clamped into the map's range
+    procedure UpdateLineMap(const AMap: TATIntArray);
     procedure Update(AChange: TATLineChangeKind; ALine, AItemCount, ALineCount: integer);
   end;
 
@@ -372,8 +379,7 @@ procedure TATGutterDecor.Update(AChange: TATLineChangeKind; ALine, AItemCount,
   ALineCount: integer);
 var
   Item: PATGutterDecorItem;
-  //bMovedHere: boolean;
-  NIndexPlaced, i: integer;
+  NNewCount, NewLine, i: integer;
 begin
   case AChange of
     TATLineChangeKind.Edited:
@@ -397,43 +403,113 @@ begin
         Clear;
       end;
 
+    TATLineChangeKind.Loaded:
+      begin
+        //2026.12 (CudaText #6740): loading replaced the document:
+        //clamp the decorations into it, then drop duplicates on one line
+        if ALineCount>0 then
+        begin
+          for i:= 0 to Count-1 do
+          begin
+            Item:= FList.ItemPtr(i);
+            if Item^.Data.LineNum>=ALineCount then
+              Item^.Data.LineNum:= ALineCount-1;
+          end;
+          DeleteDups;
+        end;
+      end;
+
+    TATLineChangeKind.Moved:
+      begin
+        //line moved from ALine to AItemCount (CudaText #6740):
+        //decoration follows its line, like other line-anchored items
+        if ALine<>AItemCount then
+        begin
+          for i:= 0 to Count-1 do
+          begin
+            Item:= FList.ItemPtr(i);
+            Item^.Data.LineNum:= MapLineIndexOnMove(Item^.Data.LineNum, ALine, AItemCount);
+          end;
+          SortByLineNum;
+        end;
+      end;
+
     TATLineChangeKind.Deleted:
       begin
         for i:= 0 to AItemCount-1 do
         begin
-          NIndexPlaced:= Find(ALine+i);
-          //bMovedHere:= false;
+          NewLine:= Find(ALine+i);
 
-          if (NIndexPlaced>=0) and FList.ItemPtr(NIndexPlaced)^.Data.DeleteOnDelLine then
+          if (NewLine>=0) and FList.ItemPtr(NewLine)^.Data.DeleteOnDelLine then
           begin
-            Delete(NIndexPlaced);
-            NIndexPlaced:= -1;
+            Delete(NewLine);
           end;
         end;
+
+        //line count after the deletion; ALineCount is the old count, because
+        //Deleted events are fired before the physical deletion (CudaText #6740)
+        NNewCount:= ALineCount-AItemCount;
 
         for i:= Count-1 downto 0 do
         begin
           Item:= FList.ItemPtr(i);
 
-          //spec case for item on last line, keep it if deleting last line
-          if (Item^.Data.LineNum>ALine) or (Item^.Data.LineNum=ALineCount-1) then
+          if Item^.Data.LineNum>=ALine then
           begin
-            Item^.Data.LineNum-= AItemCount;
-            {
-            if Item^.Data.LineNum=ALine then
-              bMovedHere:= true;
-            }
+            //2026.12 (CudaText #6740): move up and clamp, so the item never
+            //points below the deleted block (the old code could give a
+            //negative LineNum) nor past the end of document.
+            //When the deletion removes the entire document, the item's line
+            //is gone: remove the item
+            if NNewCount<=0 then
+            begin
+              Delete(i);
+              Continue;
+            end;
+            NewLine:= Max(Item^.Data.LineNum-AItemCount, ALine);
+            if NewLine>=NNewCount then
+              NewLine:= NNewCount-1;
+            if NewLine<0 then
+              NewLine:= 0;
+            Item^.Data.LineNum:= NewLine;
           end;
         end;
-
-        {
-        //delete new duplicate
-        if bMovedHere then
-          if NIndexPlaced>=0 then
-            Delete(NIndexPlaced);
-        }
       end;
   end;
+end;
+
+function _CompareGutterDecorItems(const Item1, Item2: TATGutterDecorItem): integer;
+begin
+  Result:= Item1.Data.LineNum-Item2.Data.LineNum;
+end;
+
+procedure TATGutterDecor.SortByLineNum;
+begin
+  if Count>1 then
+    FList.Sort(@_CompareGutterDecorItems);
+end;
+
+procedure TATGutterDecor.UpdateLineMap(const AMap: TATIntArray);
+//see comment in declaration
+var
+  Item: PATGutterDecorItem;
+  i, N: integer;
+begin
+  if Length(AMap)=0 then exit;
+  for i:= 0 to Count-1 do
+  begin
+    Item:= FList.ItemPtr(i);
+    N:= Item^.Data.LineNum;
+    if (N>=0) and (N<Length(AMap)) then
+      N:= AMap[N]
+    else
+    if N>High(AMap) then
+      N:= High(AMap)
+    else
+      N:= 0;
+    Item^.Data.LineNum:= N;
+  end;
+  SortByLineNum;
 end;
 
 

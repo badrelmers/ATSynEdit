@@ -70,7 +70,13 @@ type
     function Find(ALineIndex, AFromGapIndex: integer): integer;
     function DeleteForLineRange(ALineFrom, ALineTo: integer): boolean;
     function DeleteWithTag(ATag: integer): boolean;
-    procedure Update(AChange: TATLineChangeKind; ALine, AItemCount: integer);
+    //ALineCount: line count at the moment of the event (events for Deleted
+    //are fired before the physical deletion, so it is the OLD count)
+    procedure Update(AChange: TATLineChangeKind; ALine, AItemCount: integer; ALineCount: integer = 0);
+    //2026.12 (CudaText #6740): move gaps to new line indexes given by
+    //AMap[old index] (permutation made by sort/reverse/shuffle commands);
+    //gaps on lines not covered by the map are clamped into the map's range
+    procedure UpdateLineMap(const AMap: TATIntArray);
     procedure EnsureSortedIndex;
     function SortedLowerBound(ALineIndex: integer): integer;
     function SortedUpperBound(ALineIndex: integer): integer;
@@ -270,10 +276,10 @@ begin
   Result:= -1;
 end;
 
-procedure TATGaps.Update(AChange: TATLineChangeKind; ALine, AItemCount: integer);
+procedure TATGaps.Update(AChange: TATLineChangeKind; ALine, AItemCount: integer; ALineCount: integer = 0);
 var
   Item: TATGapItem;
-  i: integer;
+  NNewCount, i: integer;
 begin
   case AChange of
     TATLineChangeKind.Edited:
@@ -293,8 +299,41 @@ begin
       begin
         Clear;
       end;
+    TATLineChangeKind.Loaded:
+      begin
+        //2026.12 (CudaText #6740): loading replaced the document:
+        //clamp the gaps into it (old line indexes may point past the new
+        //end; LineIndex=-1 'before 1st line' is legal and stays)
+        if ALineCount>0 then
+          for i:= 0 to Count-1 do
+          begin
+            Item:= Items[i];
+            if Item.LineIndex>=ALineCount then
+              Item.LineIndex:= ALineCount-1;
+          end;
+      end;
+    TATLineChangeKind.Moved:
+      begin
+        //line moved from ALine to AItemCount (CudaText #6740):
+        //gap follows its line, like other line-anchored items
+        FSortedValid:= false;
+        if ALine<>AItemCount then
+          for i:= 0 to Count-1 do
+          begin
+            Item:= Items[i];
+            if Item.LineIndex>=0 then
+              Item.LineIndex:= MapLineIndexOnMove(Item.LineIndex, ALine, AItemCount);
+          end;
+      end;
     TATLineChangeKind.Deleted:
       begin
+        //line count after the deletion; ALineCount is the old count, because
+        //Deleted events are fired before the physical deletion (CudaText #6740)
+        if ALineCount>0 then
+          NNewCount:= ALineCount-AItemCount
+        else
+          NNewCount:= MaxInt;
+
         FSortedValid:= false;
         for i:= Count-1 downto 0 do
         begin
@@ -302,13 +341,47 @@ begin
           if (Item.LineIndex>=ALine) and (Item.LineIndex<ALine+AItemCount) then
           begin
             if Item.DeleteOnDelLine then
-              Delete(i);
+              Delete(i)
+            else
+            if NNewCount<=0 then
+              //deletion removes the entire document: no line exists for
+              //the gap, move it to the top position (legal for gaps)
+              Item.LineIndex:= -1
+            else
+            begin
+              //gap's line is deleted, but the gap is kept: it stays at the
+              //1st line below the deleted block; clamp, when the deletion
+              //reaches the end of document (CudaText #6740)
+              if Item.LineIndex>=NNewCount then
+                Item.LineIndex:= NNewCount-1;
+            end;
           end
           else
           if Item.LineIndex>ALine then
             Item.LineIndex:= Item.LineIndex-AItemCount;
         end;
       end;
+  end;
+end;
+
+procedure TATGaps.UpdateLineMap(const AMap: TATIntArray);
+//see comment in declaration
+var
+  Item: TATGapItem;
+  i, N: integer;
+begin
+  if Length(AMap)=0 then exit;
+  FSortedValid:= false;
+  for i:= 0 to Count-1 do
+  begin
+    Item:= Items[i];
+    N:= Item.LineIndex;
+    if N<0 then Continue; //gap at -1 (before 1st line) is legal
+    if N<Length(AMap) then
+      N:= AMap[N]
+    else
+      N:= High(AMap);
+    Item.LineIndex:= N;
   end;
 end;
 

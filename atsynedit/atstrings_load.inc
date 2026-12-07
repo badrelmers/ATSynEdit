@@ -1073,6 +1073,16 @@ begin
   ClearUndo;
   Modified:= false;
   FProgressValue:= 0;
+
+  //2026.12 (CudaText #6740): loading can replace a non-empty document
+  //(file/stream load clears the old lines silently, without line events),
+  //so line-anchored items keep their old line indexes: notify consumers
+  //to CLAMP the items into the new document (bookmarks/gaps/decors/folds
+  //which point past the end are moved to the new last line / deleted).
+  //LoadFromString/LoadFromStrings cleared the items already (evented
+  //Clear), so for them this event is a harmless no-op
+  if Count>0 then
+    DoEventChange(TATLineChangeKind.Loaded, 0, Count);
 end;
 
 
